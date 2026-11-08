@@ -9,9 +9,11 @@
 #include <moveit/robot_state/cartesian_interpolator.h>      // 用于笛卡尔直线规划
 #include <fstream>                                          // 用于读取URDF文件
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>          // 用于转换几何消息
+#include <visualization_msgs/msg/marker_array.hpp>          // 用于在 RViz 中画坐标系
 #include <termios.h>                                        // 用于串口配置
 #include <fcntl.h>                                          // 用于open
 #include <unistd.h>                                         // 用于close/read/write
+#include <sys/stat.h>                                       // 用于监视 PnPDate.cpp 修改时间
 #include <thread>                                           // 用于多线程
 #include <mutex>                                            // 用于线程同步
 #include <atomic>                                           // 用于线程安全的布尔值
@@ -77,6 +79,10 @@ static const double STEP_ROT_Q_THETA = 90.0 * deg2rad;        // 指定角（待
 // 真实插入点相对 TCP 原点(link11)的偏移，base_link 系，单位 m（插入点在 TCP 下方）
 // 视觉返回的 p 是插入点，规划下发的是 TCP 原点 → TCP目标 = 插入点 - 该偏移
 static const Eigen::Vector3d INSERT_POINT_OFFSET_IN_BASE(0.0, 0.04369, -0.08758);
+// 视觉目标点的固定偏置（m）：规划与 RViz 显示共用，两处必须一致
+static const double VISION_X_BIAS_M = 0.05;
+static const double VISION_Y_BIAS_M = 0.05;
+static const double VISION_Z_BIAS_M = 0.05;
 #define FEEDBACK_TIMEOUT_MS 1000             // 反馈超过该时长未更新则拒绝规划
 
 // 指令号分配：STM32->PC 用 0x01~0x06 与 0x0D；PC->STM32 用 0x07~0x0C
@@ -781,10 +787,10 @@ static std::vector<std::vector<float> > cartesian_plan_(const std::vector<Eigen:
         moveit::core::MaxEEFStep(CART_EEF_STEP),
         moveit::core::JumpThreshold(CART_JOINT_JUMP, 0.0),
         valid);// 生成轨迹
-        // if((double(frac) < 1.0)){
-        //     RCLCPP_ERROR(LOGGER, "笛卡尔段 %zu 未完成: %.1f%% (固件限位=%d, 碰撞=%d)", s, double(frac) * 100.0, firmware_limits, collision);
-        //     return {};
-        // }
+        if((double(frac) < 1.0)){
+            RCLCPP_ERROR(LOGGER, "笛卡尔段 %zu 未完成: %.1f%% (固件限位=%d, 碰撞=%d)", s, double(frac) * 100.0, firmware_limits, collision);
+            return {};
+        }
         //拼接
         for(auto it = traj.begin() + (s == 0 ? 0 : 1); it != traj.end(); ++it)all_states.push_back(*it);
     }
@@ -1009,12 +1015,15 @@ static void serial_thread_func() {
                         g_last_feedback_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
 
+                        // 转发给 RViz：joint5~joint11 与 URDF 一致（joint9/roll 已取反）
+                        float arm[7];
+                        for(int k = 0; k < NUM_JOINTS; k++)arm[k] = fb.joints[k];
+                        arm[4] = -fb.joints[4];   // 固件roll反馈与URDF反号
+                        feedback_pub::publish_feedback(arm);
+
                         if constexpr(RECORD_FEEDBACK){
-                            float arm[7];
-                            for(int k = 0; k < NUM_JOINTS; k++)arm[k] = fb.joints[k];
-                            arm[4] = -fb.joints[4];   // 固件roll反馈与URDF反号
-                            feedback_pub::save_feedback(fb.step_idx, arm);
-                        }  // 文件IO在锁外
+                            feedback_pub::save_feedback(fb.step_idx, arm);   // 文件IO在锁外
+                        }
                         g_exec_step = fb.step_idx;
 
                         if constexpr(!CALIB_MODE){
@@ -1171,6 +1180,16 @@ static PnPDate       g_pnp_data;              // 标定数据（内参/畸变/3D
 static CameraControl g_cam;                   // 相机句柄持有者
 static CameraStream *g_stream = nullptr;      // ★ 相机内部线程：死循环取图，缓存最新一帧
 static PnPTuner      g_pnp_tuner;             // 累计重投影误差，给出 points3D 调整建议
+static rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr g_vision_frames_pub; // 视觉三坐标系 -> RViz
+
+// 实时调参开关：true = 热重载 PnPDate.cpp 的 points3D 并在画面上显示重投影坐标
+// 需要恢复时改成 true，重新编译一次即可
+static const bool kEnablePnpLiveTune = true;
+
+// points3D 热重载：直接解析 PnPDate.cpp，保存即生效，无需重新编译
+static std::mutex  g_pnp_points_mutex;        // 保护 PnPDate::points3D 的写入与解算读取
+static std::string g_pnp_source_path;         // PnPDate.cpp 的路径
+static int64_t     g_pnp_source_mtime_ns = -1; // 上次读到的修改时间(ns)
 
 // vt[0] / vt[1] 取出来的项：6 维位姿 或 3 维向量
 struct VisionItem{
@@ -1211,8 +1230,9 @@ struct VisionTarget{
     }
 };
 
-// 调试预览：弹窗显示当前相机画面。ESC/q 关闭预览；无显示环境时自动停用，不影响主流程
-static void vision_show_debug(const cv::Mat &frame)
+// 调试预览：原图上画 8 个识别角点(实心)和 8 个重投影角点(空心)，同序号同颜色。
+// ESC/q 关闭预览；无显示环境时自动停用，不影响主流程
+static void vision_show_debug(const cv::Mat &frame, const CarTarget &t)
 {
     static int state = 0;   // 0=未开窗 1=已开窗 2=已停用
     if(state == 2 || frame.empty())return;
@@ -1222,13 +1242,61 @@ static void vision_show_debug(const cv::Mat &frame)
             cv::namedWindow("camera", cv::WINDOW_NORMAL | cv::WINDOW_KEEPRATIO);
             state = 1;
         }
-        cv::Mat view;                                   // 原图可能远超屏幕，等比缩到 1280 宽
-        const int max_w = 1280;
-        if(frame.cols > max_w){
-            const double s = (double)max_w / frame.cols;
-            cv::resize(frame, view, cv::Size(), s, s);
-        }else{
-            view = frame;
+
+        // 8 个角点各用一种颜色，识别点与重投影点用同色对应
+        static const cv::Scalar kColor[8] = {
+            cv::Scalar(0, 0, 255),   cv::Scalar(0, 128, 255),
+            cv::Scalar(0, 255, 255), cv::Scalar(0, 255, 0),
+            cv::Scalar(255, 255, 0), cv::Scalar(255, 128, 0),
+            cv::Scalar(255, 0, 0),   cv::Scalar(255, 0, 255)};
+
+        cv::Mat view = frame.clone();                   // 必须深拷贝，否则会画到相机缓冲上
+
+        std::vector<cv::Point2f> corners;
+        if(detectCorners(frame, corners) && corners.size() == 8){
+            for(int i = 0; i < 8; i++)
+                cv::circle(view, corners[i], 4, kColor[i], -1, cv::LINE_AA);
+
+            // 重投影：先把车体系位姿还原成相机系位姿，再投回图像
+            if(t.ok){
+                const CarTargetOptions opt;
+                const cv::Matx33d R_cam_from_car = opt.R_car_from_cam.t();   // 正交阵，转置即逆
+                const cv::Vec3d p_armor(g_pnp_data.m_point.x, g_pnp_data.m_point.y, g_pnp_data.m_point.z);
+                const cv::Vec3d t_armor_in_car = cv::Vec3d(t.point) - cv::Vec3d(t.R_car_from_armor * p_armor);
+                const cv::Vec3d t_armor_in_cam = R_cam_from_car * (t_armor_in_car - opt.t_cam_in_car);
+                const cv::Matx33d R_cam_from_armor = R_cam_from_car * t.R_car_from_armor;
+
+                cv::Mat rvec;
+                cv::Rodrigues(cv::Mat(R_cam_from_armor), rvec);
+                std::vector<cv::Point2f> reproj;
+                cv::projectPoints(g_pnp_data.points3D, rvec, cv::Mat(t_armor_in_cam),
+                                  g_pnp_data.cameraMatrix, g_pnp_data.distCoeffs, reproj);
+                if(kEnablePnpLiveTune){
+                    std::string line;
+                    char buf[64];
+                    for(size_t i = 0; i < reproj.size() && i < 8; i++){
+                        cv::circle(view, reproj[i], 7, kColor[i], 1, cv::LINE_AA);
+                        // 重投影点旁直接标出像素坐标，改 points3D 保存后画面立即变化
+                        std::snprintf(buf, sizeof(buf), "%zu:(%.1f,%.1f)", i, reproj[i].x, reproj[i].y);
+                        const cv::Point org((int)reproj[i].x + 8, (int)reproj[i].y - 8);
+                        cv::putText(view, buf, org, cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(0, 0, 0), 2, cv::LINE_AA);
+                        cv::putText(view, buf, org, cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+
+                        std::snprintf(buf, sizeof(buf), "p%zu(%.1f,%.1f) ", i, reproj[i].x, reproj[i].y);
+                        line += buf;
+                    }
+                    // 终端同步打印 8 个重投影坐标（500ms 一条）
+                    RCLCPP_INFO_THROTTLE(LOGGER, *g_node->get_clock(), 500, "重投影坐标(px): %s", line.c_str());
+                }else{
+                    for(size_t i = 0; i < reproj.size() && i < 8; i++)
+                        cv::circle(view, reproj[i], 7, kColor[i], 1, cv::LINE_AA);
+                }
+            }
+        }
+
+        if(view.cols > 1280){                           // 原图可能远超屏幕，等比缩到 1280 宽
+            const double s = 1280.0 / view.cols;
+            cv::resize(view, view, cv::Size(), s, s);
         }
         cv::imshow("camera", view);
         const int key = cv::waitKey(1) & 0xFF;
@@ -1242,14 +1310,167 @@ static void vision_show_debug(const cv::Mat &frame)
     }
 }
 
+// 把一个坐标系的三根轴画成 RViz 箭头：X=红、Y=绿、Z=蓝
+// origin_mm：原点(base_link系, mm)；R_car_from_frame：三轴在 base_link 下的方向(列)
+static void append_frame_axes(visualization_msgs::msg::MarkerArray& arr,
+                              const std::string& ns,
+                              const cv::Vec3d& origin_mm,
+                              const cv::Matx33d& R_car_from_frame,
+                              double axis_len_m)
+{
+    static const float kColor[3][3] = {{1.0f, 0.0f, 0.0f},
+                                       {0.0f, 1.0f, 0.0f},
+                                       {0.0f, 0.0f, 1.0f}};
+    for(int i = 0; i < 3; i++){
+        visualization_msgs::msg::Marker m;
+        m.header.frame_id = "base_link";
+        m.header.stamp = g_node->now();
+        m.ns = ns;
+        m.id = i;
+        m.type = visualization_msgs::msg::Marker::ARROW;
+        m.action = visualization_msgs::msg::Marker::ADD;
+        m.pose.position.x = origin_mm[0] / 1000.0;
+        m.pose.position.y = origin_mm[1] / 1000.0;
+        m.pose.position.z = origin_mm[2] / 1000.0;
+
+        const Eigen::Vector3d axis(R_car_from_frame(0, i), R_car_from_frame(1, i), R_car_from_frame(2, i));
+        const Eigen::Quaterniond q = Eigen::Quaterniond::FromTwoVectors(Eigen::Vector3d::UnitX(), axis.normalized());
+        m.pose.orientation.x = q.x();
+        m.pose.orientation.y = q.y();
+        m.pose.orientation.z = q.z();
+        m.pose.orientation.w = q.w();
+
+        m.scale.x = axis_len_m;   // 轴长
+        m.scale.y = 0.008;        // 杆径
+        m.scale.z = 0.016;        // 箭头直径
+        m.color.r = kColor[i][0];
+        m.color.g = kColor[i][1];
+        m.color.b = kColor[i][2];
+        m.color.a = 1.0f;
+        m.lifetime = rclcpp::Duration(1, 0);   // 1s 未刷新自动消失，避免视觉中断后残留
+        arr.markers.push_back(m);
+    }
+}
+
+// 发布视觉三坐标系到 RViz：目标点系 / 相机系 / 装甲板系（均为 base_link 下）
+static void vision_publish_frames(const CarTarget& t)
+{
+    if(!g_vision_frames_pub)return;
+
+    const CarTargetOptions opt;
+    visualization_msgs::msg::MarkerArray arr;
+
+    // 相机系：外参固定在 base_link 上，解算失败时也照常显示
+    append_frame_axes(arr, "camera", opt.t_cam_in_car, opt.R_car_from_cam, 0.10);
+
+    if(t.ok){
+        // 目标点系：原点 = 视觉目标点 + 固定偏置（与 vision_locate 的规划目标一致）
+        const cv::Vec3d target_biased(t.point[0] - VISION_X_BIAS_M * 1000.0,
+                                      t.point[1] - VISION_Y_BIAS_M * 1000.0,
+                                      t.point[2] - VISION_Z_BIAS_M * 1000.0);
+        append_frame_axes(arr, "target", target_biased, t.R_car_from_target, 0.10);
+
+        // 装甲板系：原点由目标点反推（目标点 = R_car_from_armor * p_armor + t_armor_in_car）
+        const cv::Vec3d p_armor(g_pnp_data.m_point.x, g_pnp_data.m_point.y, g_pnp_data.m_point.z);
+        const cv::Vec3d t_armor_in_car = cv::Vec3d(t.point) - cv::Vec3d(t.R_car_from_armor * p_armor);
+        append_frame_axes(arr, "armor", t_armor_in_car, t.R_car_from_armor, 0.10);
+    }
+
+    g_vision_frames_pub->publish(arr);
+}
+
+// 从 PnPDate.cpp 的源码文本里解析 points3D 初始化列表，要求正好 8 个 {x, y, z}
+static bool parse_points3d(const std::string& text, std::vector<cv::Point3f>& out)
+{
+    // 先去掉 // 行注释，避免注释里的坐标被误识别
+    std::string src;
+    src.reserve(text.size());
+    for(size_t i = 0; i < text.size(); ){
+        if(text[i] == '/' && i + 1 < text.size() && text[i + 1] == '/'){
+            while(i < text.size() && text[i] != '\n') i++;
+        }else{
+            src.push_back(text[i++]);
+        }
+    }
+
+    const size_t key = src.find("points3D");
+    if(key == std::string::npos)return false;
+    const size_t lb = src.find('{', key);
+    if(lb == std::string::npos)return false;
+
+    // 找到与 lb 配对的右花括号
+    int depth = 0;
+    size_t rb = std::string::npos;
+    for(size_t i = lb; i < src.size(); i++){
+        if(src[i] == '{')depth++;
+        else if(src[i] == '}' && --depth == 0){ rb = i; break; }
+    }
+    if(rb == std::string::npos)return false;
+
+    // 逐个提取列表里的 {x, y, z}
+    out.clear();
+    size_t p = lb + 1;
+    while(p < rb){
+        const size_t a = src.find('{', p);
+        if(a == std::string::npos || a >= rb)break;
+        const size_t b = src.find('}', a + 1);
+        if(b == std::string::npos || b > rb)break;
+        const std::string body = src.substr(a + 1, b - a - 1);
+        float x = 0, y = 0, z = 0;
+        if(std::sscanf(body.c_str(), " %f , %f , %f", &x, &y, &z) == 3)
+            out.emplace_back(x, y, z);
+        p = b + 1;
+    }
+    return out.size() == 8;
+}
+
+// 检查 PnPDate.cpp 的修改时间，变了就重读 points3D（保存后下一帧生效）
+static void pnp_reload_points_if_changed()
+{
+    if(g_pnp_source_path.empty())return;
+
+    struct stat st;
+    if(stat(g_pnp_source_path.c_str(), &st) != 0)return;
+    const int64_t mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+    if(mtime_ns == g_pnp_source_mtime_ns)return;
+    g_pnp_source_mtime_ns = mtime_ns;   // 先记下时间，解析失败也不每帧重试刷屏
+
+    std::ifstream f(g_pnp_source_path);
+    if(!f.is_open()){
+        RCLCPP_WARN(LOGGER, "points3D 热重载: 打不开 %s", g_pnp_source_path.c_str());
+        return;
+    }
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::vector<cv::Point3f> pts;
+    if(!parse_points3d(text, pts)){
+        RCLCPP_WARN(LOGGER, "points3D 热重载: 解析失败（需要 8 个 {x,y,z}），继续使用旧值");
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_pnp_points_mutex);
+        PnPDate::points3D = pts;
+    }
+    g_pnp_tuner.reset();   // 旧点累计的调整建议作废
+    RCLCPP_INFO(LOGGER, "points3D 已热重载(%zu 点)，无需重新编译:", pts.size());
+    for(size_t i = 0; i < pts.size(); i++)
+        RCLCPP_INFO(LOGGER, "  p%zu = (%.2f, %.2f, %.2f)", i, pts[i].x, pts[i].y, pts[i].z);
+}
+
 // ★ 相机线程里的每帧回调：解算 + 打印重投影误差 + 定期给三维坐标修正建议
 static void vision_on_frame(const cv::Mat &frame)
 {
-#if VISION_DEBUG_SHOW
-    vision_show_debug(frame);      // 放在解算前，解算失败时也能看到画面
-#endif
+    if(kEnablePnpLiveTune)pnp_reload_points_if_changed();   // 先看 PnPDate.cpp 有没有改
     // PnPTuner::add() 内部完成检测+解算，并累计每个 3D 点的偏差
-    const CarTarget t = g_pnp_tuner.add(frame, g_pnp_data);
+    CarTarget t;
+    {
+        std::lock_guard<std::mutex> lock(g_pnp_points_mutex);   // 防止热重载同时改写 points3D
+        t = g_pnp_tuner.add(frame, g_pnp_data);
+    }
+    vision_publish_frames(t);      // 视觉三坐标系 -> RViz
+#if VISION_DEBUG_SHOW
+    vision_show_debug(frame, t);   // 画 8 个识别角点 + 8 个重投影角点
+#endif
     if(!t.ok){
         RCLCPP_WARN_THROTTLE(LOGGER, *g_node->get_clock(), 2000,
                              "视觉解算失败: %s", t.reason.c_str());
@@ -1277,6 +1498,24 @@ static bool vision_init()
     g_cam.set_exposuregain(VISION_EXPOSURE_US, VISION_GAIN_DB);
     g_cam.set_buffer(VISION_BUFFER_NUM);
     g_cam.start_streaming();              // 必须先起流，否则 grab 取不到图
+
+    // PnPDate.cpp 路径：由编译期 __FILE__ 反推源码目录（colcon 以绝对路径编译）
+    if(kEnablePnpLiveTune){
+        const std::string self(__FILE__);
+        const size_t slash = self.find_last_of('/');
+        g_pnp_source_path = (slash == std::string::npos) ? std::string()
+                           : self.substr(0, slash) + "/../../vision/PnPDate/lib/src/PnPDate.cpp";
+        struct stat st;
+        if(g_pnp_source_path.empty() || stat(g_pnp_source_path.c_str(), &st) != 0){
+            RCLCPP_WARN(LOGGER, "points3D 热重载已禁用: 找不到 PnPDate.cpp (%s)", g_pnp_source_path.c_str());
+            g_pnp_source_path.clear();
+        }else{
+            RCLCPP_INFO(LOGGER, "points3D 热重载已开启: %s", g_pnp_source_path.c_str());
+            pnp_reload_points_if_changed();   // 启动时先按源码值加载一次
+        }
+    }
+
+    g_vision_frames_pub = g_node->create_publisher<visualization_msgs::msg::MarkerArray>("/vision_frames", 10);
 
     g_stream = new CameraStream(g_cam);
     g_stream->setCallback(vision_on_frame);   // ★ 相机线程内每帧解算 + 打印误差/建议
@@ -1321,7 +1560,11 @@ static VisionTarget vision_locate()
         return t;
     }
 
-    const CarTargetPose r = solveCarTargetPose(frame, g_pnp_data);
+    CarTargetPose r;
+    {
+        std::lock_guard<std::mutex> lock(g_pnp_points_mutex);   // 防止热重载同时改写 points3D
+        r = solveCarTargetPose(frame, g_pnp_data);
+    }
     if(!r.ok){
         RCLCPP_ERROR(LOGGER, "视觉解算失败: %s", r.reason.c_str());
         return t;
@@ -1337,7 +1580,9 @@ static VisionTarget vision_locate()
     const cv::Vec3d vec3b = r[2];   // 目标向量2（板面内）
 
     t.p   = Eigen::Vector3d(pose6[0], pose6[1], pose6[2]) / 1000.0;  // mm -> m
-    t.p.z() -= 0.2;                                      // z 固定偏置补偿
+    t.p.z() -= VISION_Z_BIAS_M;                          // z 固定偏置补偿
+    t.p.y() -= VISION_Y_BIAS_M;                          // y 固定偏置补偿
+    t.p.x() -= VISION_X_BIAS_M;
     t.rpy = Eigen::Vector3d(pose6[3], pose6[4], pose6[5]);           // rad
     t.v1  = Eigen::Vector3d(vec3[0], vec3[1], vec3[2]);
     t.v2  = Eigen::Vector3d(vec3b[0], vec3b[1], vec3b[2]);
@@ -1432,7 +1677,18 @@ static bool build_plan_(PlanKind kind, std::vector<std::vector<float> >& traj){
             RCLCPP_INFO(LOGGER, "规划目标: (%.3f,%.3f,%.3f) 四元数(%.3f,%.3f,%.3f,%.3f)",
                     target.translation().x(), target.translation().y(), target.translation().z(),
                     q_print.w(), q_print.x(), q_print.y(), q_print.z());
+            const VisionTarget vision_target = vision_locate();
+            if(!vision_target.ok){
+                g_fail_reason = "NO_VISION_TARGET";
+                return false;
+            }
+            if(!add_pillar_collision(vision_target.p, vision_target.v1)){
+                RCLCPP_ERROR(LOGGER, "添加柱碰撞体失败");
+                g_fail_reason = "ADD_COLLILLAR_FAIL";
+                return false;
+            }
             traj = best_plan_(target);
+            remove_pillar_collision();
             return !traj.empty();
         }
         case PlanKind::DBG_DELTA: {

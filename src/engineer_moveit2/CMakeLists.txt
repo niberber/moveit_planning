@@ -7,6 +7,7 @@ find_package(moveit_ros_planning_interface REQUIRED)
 find_package(moveit_core REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
 find_package(ament_index_cpp REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(OpenCV REQUIRED)
@@ -26,6 +27,7 @@ ament_target_dependencies(moveit_planning
   moveit_core
   moveit_ros_planning_interface
   sensor_msgs
+  visualization_msgs
   ament_index_cpp
 )
 
